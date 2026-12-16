@@ -5,7 +5,7 @@ from app.database import Base
 
 _EQUIPAMENTOS_PADRAO = (
     "Dosímetro acústico de ruído da marca CRIFFER, modelo SONUS 2, calibrado com "
-    "um calibrador acústico da marca Instrutherm, modelo QC-10."
+    "um calibrador acústico da marca Instrutherm, modelo CAL-1000."
 )
 
 _CONFIG_DOSIMETRO_PADRAO = (
