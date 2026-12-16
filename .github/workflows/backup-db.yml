@@ -1,6 +1,6 @@
-# Backup semanal do banco (PostgreSQL / Supabase), grátis, via GitHub Actions.
+# Backup diário do banco (PostgreSQL / Supabase), grátis, via GitHub Actions.
 #
-# O que faz: todo domingo (e sob demanda) tira um pg_dump do schema "public",
+# O que faz: todo dia (e sob demanda) tira um pg_dump do schema "public",
 # CRIPTOGRAFA com senha (o banco tem CPF e dados de saúde ocupacional) e guarda
 # como "artifact" deste repositório por 90 dias.
 #
@@ -24,7 +24,9 @@ name: Backup do banco
 
 on:
   schedule:
-    - cron: "0 6 * * 0"   # domingo 06:00 UTC (02:00 em Manaus)
+    # Diário: além do backup, mantém o projeto Supabase (plano Free) ativo —
+    # projeto Free sem atividade por ~7 dias é pausado.
+    - cron: "0 6 * * *"   # todo dia 06:00 UTC (02:00 em Manaus)
   workflow_dispatch:
 
 permissions:
@@ -49,6 +51,15 @@ jobs:
           # o risco de usar a versão errada (o Supabase roda Postgres 17 e
           # pg_dump recusa fazer dump de um servidor mais novo que ele).
           echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+
+      - name: Manter ativo o banco novo (migração)
+        # Enquanto o projeto novo não está em uso, uma consulta diária evita a pausa.
+        # Sem o secret NEW_DATABASE_URL, o passo não faz nada.
+        env:
+          NEW_DATABASE_URL: ${{ secrets.NEW_DATABASE_URL }}
+        run: |
+          if [ -z "$NEW_DATABASE_URL" ]; then echo "NEW_DATABASE_URL ausente: nada a fazer"; exit 0; fi
+          psql "$NEW_DATABASE_URL" -v ON_ERROR_STOP=1 -qtAc "select 1" >/dev/null && echo "Banco novo: ok"
 
       - name: Gerar e criptografar o backup
         env:

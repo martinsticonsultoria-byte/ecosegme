@@ -1,0 +1,117 @@
+# Copia o banco de produção (schema "public") para o novo projeto Supabase.
+#
+# Uso único (migração de conta). Segredos necessários no repositório:
+#   DATABASE_URL      banco ATUAL (origem) — o mesmo usado pelo backup semanal
+#   NEW_DATABASE_URL  banco NOVO (destino) — string "Session pooler" (porta 5432)
+#
+# Rodar: aba Actions > "Migrar banco" > Run workflow.
+#   limpar_destino = false  → recusa rodar se o destino já tiver tabelas (padrão, seguro)
+#   limpar_destino = true   → apaga as tabelas do schema public do DESTINO antes de copiar
+#                             (usado na virada, depois de um ensaio). Nunca toca na origem.
+#
+# O log mostra só nomes de tabela e contagem de linhas (nenhum dado).
+
+name: Migrar banco
+
+on:
+  workflow_dispatch:
+    inputs:
+      limpar_destino:
+        description: "Apagar as tabelas do DESTINO antes de copiar (use na virada, após o ensaio)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  migrar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Instalar cliente PostgreSQL 17
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+
+      - name: Conferir origem e destino
+        env:
+          ORIGEM: ${{ secrets.DATABASE_URL }}
+          DESTINO: ${{ secrets.NEW_DATABASE_URL }}
+          LIMPAR: ${{ inputs.limpar_destino }}
+        run: |
+          set -euo pipefail
+          test -n "$ORIGEM"  || { echo "::error::Secret DATABASE_URL não configurado"; exit 1; }
+          test -n "$DESTINO" || { echo "::error::Secret NEW_DATABASE_URL não configurado"; exit 1; }
+          ref() { echo "$1" | grep -oE '(postgres\.|db\.)[a-z0-9]{20}' | head -1 | sed -E 's/^(postgres|db)\.//'; }
+          # trava: o destino TEM de ser o projeto novo, e nunca o mesmo da origem
+          test "$(ref "$DESTINO")" = "jraxfjhggymfficgniym" || { echo "::error::NEW_DATABASE_URL não é do projeto novo (jraxfjhggymfficgniym) — abortado"; exit 1; }
+          test "$(ref "$ORIGEM")" != "jraxfjhggymfficgniym" || { echo "::error::DATABASE_URL já aponta para o projeto novo — abortado"; exit 1; }
+          A=$(psql "$ORIGEM"  -Atc "select count(*) from pg_tables where schemaname='public'")
+          B=$(psql "$DESTINO" -Atc "select count(*) from pg_tables where schemaname='public'")
+          echo "Tabelas na origem: $A  |  tabelas no destino: $B"
+          test "$A" -gt 0 || { echo "::error::Origem sem tabelas — conferir DATABASE_URL"; exit 1; }
+          if [ "$B" -gt 0 ] && [ "$LIMPAR" != "true" ]; then
+            echo "::error::Destino já tem $B tabelas. Rode de novo com limpar_destino=true se for a virada."
+            exit 1
+          fi
+
+      - name: Limpar destino (só se pedido)
+        if: ${{ inputs.limpar_destino }}
+        env:
+          DESTINO: ${{ secrets.NEW_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          psql "$DESTINO" -v ON_ERROR_STOP=1 <<'SQL'
+          do $$
+          declare r record;
+          begin
+            for r in select tablename from pg_tables where schemaname='public' loop
+              execute format('drop table if exists public.%I cascade', r.tablename);
+            end loop;
+            for r in select sequence_name from information_schema.sequences where sequence_schema='public' loop
+              execute format('drop sequence if exists public.%I cascade', r.sequence_name);
+            end loop;
+            for r in select t.typname from pg_type t join pg_namespace n on n.oid=t.typnamespace
+                     where n.nspname='public' and t.typtype in ('e','d') loop
+              execute format('drop type if exists public.%I cascade', r.typname);
+            end loop;
+          end $$;
+          SQL
+          echo "Destino limpo: $(psql "$DESTINO" -Atc "select count(*) from pg_tables where schemaname='public'") tabelas"
+
+      - name: Copiar (pg_dump → pg_restore)
+        env:
+          ORIGEM: ${{ secrets.DATABASE_URL }}
+          DESTINO: ${{ secrets.NEW_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          pg_dump "$ORIGEM" --schema=public --format=custom --no-owner --no-privileges --file=banco.dump
+          # o schema "public" já existe no projeto novo: tira a criação dele da lista
+          pg_restore --list banco.dump | grep -v -E "SCHEMA - public|COMMENT - SCHEMA public" > lista.txt
+          pg_restore --no-owner --no-privileges --exit-on-error --use-list=lista.txt --dbname "$DESTINO" banco.dump
+          rm -f banco.dump lista.txt
+          echo "Cópia concluída."
+
+      - name: Comparar contagem de linhas
+        env:
+          ORIGEM: ${{ secrets.DATABASE_URL }}
+          DESTINO: ${{ secrets.NEW_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          Q="select string_agg(format('select %L as t, count(*) as n from public.%I', tablename, tablename), ' union all ') from pg_tables where schemaname='public'"
+          psql "$ORIGEM"  -Atc "$(psql "$ORIGEM"  -Atc "$Q") " | LC_ALL=C sort > origem.txt
+          psql "$DESTINO" -Atc "$(psql "$DESTINO" -Atc "$Q") " | LC_ALL=C sort > destino.txt
+          echo "tabela|origem|destino"
+          LC_ALL=C join -t'|' -a1 -a2 -e 'FALTA' -o 0,1.2,2.2 origem.txt destino.txt | tee comparacao.txt
+          if diff -q origem.txt destino.txt >/dev/null; then
+            echo "OK: todas as tabelas com a mesma quantidade de linhas."
+          else
+            echo "::error::Contagens diferentes entre origem e destino (ver tabela acima)."
+            exit 1
+          fi
